@@ -1,0 +1,141 @@
+ *PROCESS MARGINS(2,72) OPTIONS(STMT);
+/******************************************************************/
+/*  FIDFEES  --  daily fee accrual & monthly fee billing            */
+/*                                                                 */
+/*  Daily accrual:                                                 */
+/*     accrual = avg_market_value * tier_rate * days/365            */
+/*     where days = settle_dt - last_accr_dt   (Actual/365)         */
+/*                                                                 */
+/*  Tiered fee schedule (basis points / annum):                    */
+/*     0       -- 1,000,000      125 bps                           */
+/*     1,000,000 -- 5,000,000     90 bps                           */
+/*     5,000,000 -- 25,000,000    65 bps                           */
+/*     25,000,000+                40 bps                           */
+/*                                                                 */
+/*  Minimum annual fee 5,000 USD; pro-rated during partial months. */
+/*  Bills first against the income side, then principal.            */
+/******************************************************************/
+ FIDFEES: PROC(P_TRX, P_RC) REORDER;
+
+  %INCLUDE ACCOUNTS;
+  %INCLUDE TRANSACTIONS;
+  %INCLUDE LEDGER;
+  %INCLUDE CODES;
+
+  DCL P_TRX     POINTER;
+  DCL P_RC      FIXED BIN(15);
+  DCL FIDAUDIT  ENTRY(CHAR(16), CHAR(8), CHAR(60));
+
+  DCL TIER_BREAK(4) FIXED DEC(15,2) STATIC INIT(
+        1000000.00, 5000000.00, 25000000.00, 999999999999.99);
+  DCL TIER_RATE (4) FIXED DEC(11,7) STATIC INIT(
+        0.0125000, 0.0090000, 0.0065000, 0.0040000);
+  DCL MIN_ANNUAL_FEE  FIXED DEC(15,2) STATIC INIT(5000.00);
+  DCL DAYS_IN_YEAR    FIXED BIN(15)   STATIC INIT(360);
+
+  DCL AVG_MV       FIXED DEC(15,2);
+  DCL DAYS_ACCR    FIXED BIN(15);
+  DCL TIER_LO      FIXED DEC(15,2);
+  DCL TIER_HI      FIXED DEC(15,2);
+  DCL TIER_AMT     FIXED DEC(15,2);
+  DCL ACCRUAL      FIXED DEC(15,2) INIT(0);
+  DCL I            FIXED BIN(15);
+  DCL FROM_INCOME  FIXED DEC(15,2);
+  DCL FROM_PRIN    FIXED DEC(15,2);
+  DCL TODAY        FIXED DEC(7);
+
+  EXEC SQL INCLUDE SQLCA;
+
+  TRX_PTR = P_TRX;
+  P_RC    = RC_OK;
+
+  EXEC SQL
+     SELECT ACCT_PRIN_BAL, ACCT_INC_BAL,
+            ACCT_FEE_ACCRUED, ACCT_LAST_ACCR_DT,
+            ACCT_HIGH_BAL_YTD
+       INTO :ACCT_REC.ACCT_PRIN_BAL, :ACCT_REC.ACCT_INC_BAL,
+            :ACCT_REC.ACCT_FEE_ACCRUED, :ACCT_REC.ACCT_LAST_ACCR_DT,
+            :ACCT_REC.ACCT_HIGH_BAL_YTD
+       FROM FID.ACCT_MASTER
+      WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+        FOR UPDATE OF ACCT_PRIN_BAL, ACCT_INC_BAL,
+                      ACCT_FEE_ACCRUED, ACCT_LAST_ACCR_DT;
+
+  IF SQLCODE = 100 THEN DO;
+     P_RC = RC_ERR;
+     RETURN;
+  END;
+
+  TODAY = TRX_REC.TRX_TRADE_DT;
+  CALL JULIAN_DIFF(ACCT_REC.ACCT_LAST_ACCR_DT, TODAY, DAYS_ACCR);
+
+  /* AVG market value approximated by the YTD high-water mark,
+     which the upstream batch refreshes nightly                       */
+  AVG_MV = ACCT_REC.ACCT_HIGH_BAL_YTD;
+
+  /* tier walk -- accumulate (slice * rate * days / 365)              */
+  TIER_LO = 0;
+  DO I = 1 TO HBOUND(TIER_BREAK,1);
+     TIER_HI = TIER_BREAK(I);
+     IF AVG_MV <= TIER_LO THEN LEAVE;
+     IF AVG_MV < TIER_HI THEN
+        TIER_AMT = AVG_MV - TIER_LO;
+     ELSE
+        TIER_AMT = TIER_HI - TIER_LO;
+     ACCRUAL = ACCRUAL + TIER_AMT * TIER_RATE(I)
+                       * DAYS_ACCR / DAYS_IN_YEAR;
+     TIER_LO = TIER_HI;
+  END;
+
+  /* roll the running accrual.  We do NOT bill yet -- the monthly run
+     looks at ACCT_FEE_ACCRUED and clears it on a TRX_FEE_BILL.        */
+  ACCT_REC.ACCT_FEE_ACCRUED = ACCT_REC.ACCT_FEE_ACCRUED + ACCRUAL;
+  ACCT_REC.ACCT_LAST_ACCR_DT = TODAY;
+
+  /* if this transaction is the monthly bill, deduct from balances    */
+  IF TRX_REC.TRX_TYPE = TRX_FEE_BILL THEN DO;
+     /* enforce minimum annual fee, pro-rated to month                */
+     IF ACCT_REC.ACCT_FEE_ACCRUED * 12 < MIN_ANNUAL_FEE THEN
+        ACCT_REC.ACCT_FEE_ACCRUED = MIN_ANNUAL_FEE / 12;
+
+     /* take from income first, then principal                         */
+     IF ACCT_REC.ACCT_INC_BAL >= ACCT_REC.ACCT_FEE_ACCRUED THEN DO;
+        FROM_INCOME = ACCT_REC.ACCT_FEE_ACCRUED;
+        FROM_PRIN   = 0;
+     END;
+     ELSE DO;
+        FROM_INCOME = ACCT_REC.ACCT_INC_BAL;
+        FROM_PRIN   = ACCT_REC.ACCT_FEE_ACCRUED - FROM_INCOME;
+     END;
+
+     ACCT_REC.ACCT_INC_BAL  = ACCT_REC.ACCT_INC_BAL  - FROM_INCOME;
+     ACCT_REC.ACCT_PRIN_BAL = ACCT_REC.ACCT_PRIN_BAL - FROM_PRIN;
+     ACCT_REC.ACCT_FEE_ACCRUED = 0;
+  END;
+
+  EXEC SQL
+     UPDATE FID.ACCT_MASTER
+        SET ACCT_PRIN_BAL    = :ACCT_REC.ACCT_PRIN_BAL,
+            ACCT_INC_BAL     = :ACCT_REC.ACCT_INC_BAL,
+            ACCT_FEE_ACCRUED = :ACCT_REC.ACCT_FEE_ACCRUED,
+            ACCT_LAST_ACCR_DT= :ACCT_REC.ACCT_LAST_ACCR_DT
+      WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM;
+
+  CALL FIDAUDIT(TRX_REC.TRX_ID, 'FEES    ', 'fees accrued/billed');
+  RETURN;
+
+ /* ------------- inner: signed Julian-day difference --------------- */
+ JULIAN_DIFF: PROC(D1, D2, NDAYS);
+   DCL (D1, D2)  FIXED DEC(7);
+   DCL NDAYS     FIXED BIN(15);
+   DCL Y1 FIXED BIN(15); DCL DOY1 FIXED BIN(15);
+   DCL Y2 FIXED BIN(15); DCL DOY2 FIXED BIN(15);
+   Y1   = DIVIDE(D1, 1000, 15);
+   DOY1 = MOD(D1, 1000);
+   Y2   = DIVIDE(D2, 1000, 15);
+   DOY2 = MOD(D2, 1000);
+   /* approx -- assume 365 day years; leap years drift by 1d/yr        */
+   NDAYS = (Y2 - Y1) * 365 + (DOY2 - DOY1);
+ END JULIAN_DIFF;
+
+ END FIDFEES;

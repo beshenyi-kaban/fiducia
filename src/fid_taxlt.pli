@@ -1,0 +1,206 @@
+ *PROCESS MARGINS(2,72) OPTIONS(STMT);
+/******************************************************************/
+/*  FIDTAXLT  --  tax-lot maintenance for buy/sell trades           */
+/*                                                                 */
+/*  Lots live in FID.TAX_LOT keyed by (acct, cusip, open_dt, seq).  */
+/*  On a BUY a new lot is opened.  On a SELL the system relieves   */
+/*  lots in FIFO order (or moves to a single average-cost lot if    */
+/*  the account/security is flagged 'A').  Realised gain/loss is    */
+/*  computed and posted to PRINCIPAL.                               */
+/*                                                                 */
+/*  Wash-sale rule (IRC s.1091): a loss is disallowed if a          */
+/*  substantially-identical security is bought within 30 days       */
+/*  before or after the loss sale.  Disallowed loss is added to     */
+/*  the basis of the replacement lot and a flag is set.             */
+/******************************************************************/
+ FIDTAXLT: PROC(P_TRX, P_RC) REORDER;
+
+  %INCLUDE TRANSACTIONS;
+  %INCLUDE LEDGER;
+  %INCLUDE CODES;
+
+  DCL P_TRX     POINTER;
+  DCL P_RC      FIXED BIN(15);
+  DCL FIDAUDIT  ENTRY(CHAR(16), CHAR(8), CHAR(60));
+  DCL FIDPOST   ENTRY(POINTER, FIXED BIN(15));
+
+  /* lot row mirror -- DB2 column order kept in sync with DDL         */
+  DCL  1 LOT_REC,
+         2 LOT_ACCT       CHAR(12),
+         2 LOT_CUSIP      CHAR(9),
+         2 LOT_OPEN_DT    FIXED DEC(7),
+         2 LOT_SEQ        FIXED BIN(31),
+         2 LOT_QTY        FIXED DEC(15,4),
+         2 LOT_BASIS      FIXED DEC(15,2),
+         2 LOT_METHOD     CHAR(1),
+         2 LOT_WASH_FLAG  CHAR(1);
+
+  DCL REMAINING       FIXED DEC(15,4);
+  DCL REMOVE_QTY      FIXED DEC(15,4);
+  DCL COST_REMOVED    FIXED DEC(15,2);
+  DCL PROCEEDS        FIXED DEC(15,2);
+  DCL REALISED        FIXED DEC(15,2);
+  DCL UNIT_BASIS      FIXED DEC(15,6);
+  DCL WASH_AMT        FIXED DEC(15,2) INIT(0);
+  DCL WASH_LOT_FOUND  BIT(1) INIT('0'B);
+  DCL FIDPOST_TRX     CHAR(256);
+  DCL TRX_PTR2        POINTER;
+
+  EXEC SQL INCLUDE SQLCA;
+
+  TRX_PTR = P_TRX;
+  P_RC    = RC_OK;
+
+  IF TRX_REC.TRX_TYPE = TRX_BUY THEN DO;
+     /* open a new lot.  basis includes commissions/fees in NET_AMT.  */
+     LOT_REC.LOT_ACCT      = TRX_REC.TRX_ACCT_NUM;
+     LOT_REC.LOT_CUSIP     = TRX_REC.TRX_CUSIP;
+     LOT_REC.LOT_OPEN_DT   = TRX_REC.TRX_TRADE_DT;
+     LOT_REC.LOT_QTY       = TRX_REC.TRX_QTY;
+     LOT_REC.LOT_BASIS     = TRX_REC.TRX_NET_AMT;
+     LOT_REC.LOT_METHOD    = TRX_REC.TRX_LOT_METHOD;
+     LOT_REC.LOT_WASH_FLAG = ' ';
+
+     /* if a wash sale within 30 days disallowed a loss, fold it into
+        this replacement lot's basis (s.1091)                         */
+     EXEC SQL
+        SELECT COALESCE(SUM(WASH_DEFERRED), 0)
+          INTO :WASH_AMT
+          FROM FID.WASH_PENDING
+         WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+           AND CUSIP    = :TRX_REC.TRX_CUSIP
+           AND SOLD_DT  BETWEEN :TRX_REC.TRX_TRADE_DT - 30
+                            AND :TRX_REC.TRX_TRADE_DT + 30;
+     IF WASH_AMT > 0 THEN DO;
+        LOT_REC.LOT_BASIS     = LOT_REC.LOT_BASIS + WASH_AMT;
+        LOT_REC.LOT_WASH_FLAG = 'W';
+        EXEC SQL
+           DELETE FROM FID.WASH_PENDING
+            WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+              AND CUSIP    = :TRX_REC.TRX_CUSIP;
+     END;
+
+     EXEC SQL
+        INSERT INTO FID.TAX_LOT
+               (ACCT_NUM, CUSIP, OPEN_DT, QTY, BASIS,
+                METHOD, WASH_FLAG)
+        VALUES (:LOT_REC.LOT_ACCT, :LOT_REC.LOT_CUSIP,
+                :LOT_REC.LOT_OPEN_DT, :LOT_REC.LOT_QTY,
+                :LOT_REC.LOT_BASIS,   :LOT_REC.LOT_METHOD,
+                :LOT_REC.LOT_WASH_FLAG);
+     CALL FIDAUDIT(TRX_REC.TRX_ID, 'TAXLT   ', 'lot opened');
+     RETURN;
+  END;
+
+  /* ---- SELL ----------------------------------------------------- */
+
+  REMAINING    = TRX_REC.TRX_QTY;
+  PROCEEDS     = TRX_REC.TRX_NET_AMT;
+  COST_REMOVED = 0;
+
+  IF TRX_REC.TRX_LOT_METHOD = 'A' THEN DO;
+     /* average cost: relieve a single synthetic lot                  */
+     EXEC SQL
+        SELECT QTY, BASIS
+          INTO :LOT_REC.LOT_QTY, :LOT_REC.LOT_BASIS
+          FROM FID.TAX_LOT
+         WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+           AND CUSIP    = :TRX_REC.TRX_CUSIP
+           AND METHOD   = 'A'
+           FOR UPDATE OF QTY, BASIS;
+     IF SQLCODE = 100 | LOT_REC.LOT_QTY < REMAINING THEN DO;
+        P_RC = RC_ERR; RETURN;
+     END;
+     UNIT_BASIS   = LOT_REC.LOT_BASIS / LOT_REC.LOT_QTY;
+     COST_REMOVED = REMAINING * UNIT_BASIS;
+     LOT_REC.LOT_QTY   = LOT_REC.LOT_QTY   - REMAINING;
+     LOT_REC.LOT_BASIS = LOT_REC.LOT_BASIS - COST_REMOVED;
+     EXEC SQL
+        UPDATE FID.TAX_LOT
+           SET QTY  = :LOT_REC.LOT_QTY,
+               BASIS= :LOT_REC.LOT_BASIS
+         WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+           AND CUSIP    = :TRX_REC.TRX_CUSIP
+           AND METHOD   = 'A';
+  END;
+  ELSE DO;
+     /* FIFO -- walk lots oldest first, peeling qty off each one      */
+     EXEC SQL
+        DECLARE LOT_CSR CURSOR FOR
+           SELECT OPEN_DT, SEQ, QTY, BASIS
+             FROM FID.TAX_LOT
+            WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+              AND CUSIP    = :TRX_REC.TRX_CUSIP
+              AND METHOD   = 'F'
+              AND QTY      > 0
+            ORDER BY OPEN_DT DESC, SEQ DESC
+              FOR UPDATE OF QTY, BASIS;
+     EXEC SQL OPEN LOT_CSR;
+     DO WHILE (REMAINING > 0);
+        EXEC SQL FETCH LOT_CSR INTO
+                 :LOT_REC.LOT_OPEN_DT, :LOT_REC.LOT_SEQ,
+                 :LOT_REC.LOT_QTY,     :LOT_REC.LOT_BASIS;
+        IF SQLCODE = 100 THEN DO;
+           P_RC = RC_ERR;
+           CALL FIDAUDIT(TRX_REC.TRX_ID, 'TAXLT   ',
+                         'insufficient lots to cover sell');
+           EXEC SQL CLOSE LOT_CSR;
+           RETURN;
+        END;
+        IF LOT_REC.LOT_QTY <= REMAINING THEN
+           REMOVE_QTY = LOT_REC.LOT_QTY;
+        ELSE
+           REMOVE_QTY = REMAINING;
+
+        UNIT_BASIS   = LOT_REC.LOT_BASIS / LOT_REC.LOT_QTY;
+        COST_REMOVED = COST_REMOVED + REMOVE_QTY * UNIT_BASIS;
+        EXEC SQL
+           UPDATE FID.TAX_LOT
+              SET QTY   = QTY   - :REMOVE_QTY,
+                  BASIS = BASIS - :REMOVE_QTY * :UNIT_BASIS
+            WHERE CURRENT OF LOT_CSR;
+        REMAINING = REMAINING - REMOVE_QTY;
+     END;
+     EXEC SQL CLOSE LOT_CSR;
+  END;
+
+  REALISED = PROCEEDS - COST_REMOVED;
+
+  /* wash-sale check: if this is a loss and a substantially-identical
+     buy occurred in the surrounding 30-day window, defer the loss.   */
+  IF REALISED < 0 THEN DO;
+     EXEC SQL
+        SELECT 1
+          INTO :WASH_LOT_FOUND
+          FROM FID.TAX_LOT
+         WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+           AND CUSIP    = :TRX_REC.TRX_CUSIP
+           AND OPEN_DT  BETWEEN :TRX_REC.TRX_TRADE_DT - 30
+                            AND :TRX_REC.TRX_TRADE_DT + 30
+         FETCH FIRST 1 ROW ONLY;
+     IF SQLCODE = 0 THEN DO;
+        EXEC SQL
+           INSERT INTO FID.WASH_PENDING
+                  (ACCT_NUM, CUSIP, SOLD_DT, WASH_DEFERRED)
+           VALUES (:TRX_REC.TRX_ACCT_NUM, :TRX_REC.TRX_CUSIP,
+                   :TRX_REC.TRX_TRADE_DT, :REALISED);
+        REALISED = 0;
+     END;
+  END;
+
+  /* post realised gain/loss to principal via FIDPOST                 */
+  FIDPOST_TRX = ' ';
+  TRX_PTR2 = ADDR(FIDPOST_TRX);
+  TRX_PTR  = TRX_PTR2;
+  TRX_REC.TRX_ID       = TRX_REC.TRX_ID;
+  TRX_REC.TRX_ACCT_NUM = LOT_REC.LOT_ACCT;
+  TRX_REC.TRX_TYPE     = TRX_DEPOSIT;
+  TRX_REC.TRX_NET_AMT  = REALISED;
+  TRX_REC.TRX_CCY      = 'USD';
+  TRX_REC.TRX_PI_FLAG  = PI_PRINCIPAL;
+  CALL FIDPOST(TRX_PTR2, P_RC);
+
+  CALL FIDAUDIT(TRX_REC.TRX_ID, 'TAXLT   ', 'sell processed');
+  RETURN;
+
+ END FIDTAXLT;

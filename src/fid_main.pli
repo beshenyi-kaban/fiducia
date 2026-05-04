@@ -1,0 +1,147 @@
+ *PROCESS MARGINS(2,72) OPTIONS(STMT) RULES(NOLAXCTL);
+/******************************************************************/
+/*  FIDMAIN  --  Daily driver for fiduciary subledger              */
+/*                                                                 */
+/*  Reads TRXIN (QSAM, FB 256) one record at a time, validates,    */
+/*  dispatches to the appropriate FIDxxx posting routine, and      */
+/*  emits a per-batch control report on SYSPRINT.  Commits every   */
+/*  500 records to keep the DB2 lock footprint small.              */
+/*                                                                 */
+/*  Exit codes                                                     */
+/*    0   clean run, no warnings                                   */
+/*    4   one or more records bypassed (logged)                    */
+/*    8   posting error, batch backed out                          */
+/*   16   I/O failure or unexpected exception                      */
+/******************************************************************/
+ FIDMAIN: PROC OPTIONS(MAIN) REORDER;
+
+  %INCLUDE ACCOUNTS;
+  %INCLUDE TRANSACTIONS;
+  %INCLUDE LEDGER;
+  %INCLUDE CODES;
+
+  /* External entry points of the posting routines.  Each one takes
+     a TRX record by reference and returns RC in the second arg.    */
+  DCL FIDPOST  ENTRY(POINTER, FIXED BIN(15));
+  DCL FIDFEES  ENTRY(POINTER, FIXED BIN(15));
+  DCL FIDTAXLT ENTRY(POINTER, FIXED BIN(15));
+  DCL FIDFX    ENTRY(POINTER, FIXED BIN(15));
+  DCL FIDCORP  ENTRY(POINTER, FIXED BIN(15));
+  DCL FIDCASH  ENTRY(CHAR(12), FIXED BIN(15));
+  DCL FIDAUDIT ENTRY(CHAR(16), CHAR(8), CHAR(60));
+  DCL FIDVAL   ENTRY(POINTER, FIXED BIN(15));
+
+  DCL TRXIN     FILE RECORD INPUT  ENV(FB RECSIZE(256) BLKSIZE(27904));
+  DCL SYSPRINT  FILE STREAM OUTPUT PRINT;
+  DCL TRXBUF    CHAR(256);
+  DCL RC        FIXED BIN(15) INIT(0);
+  DCL SUBRC     FIXED BIN(15) INIT(0);
+  DCL N_READ    FIXED BIN(31) INIT(0);
+  DCL N_POSTED  FIXED BIN(31) INIT(0);
+  DCL N_BYPASS  FIXED BIN(31) INIT(0);
+  DCL EOF_FLAG  BIT(1) INIT('0'B);
+  DCL COMMIT_AT FIXED BIN(15) STATIC INIT(500);
+  DCL CUR_BATCH FIXED BIN(31) INIT(0);
+  DCL SWEEP_LIST(10000) CHAR(12);
+  DCL SWEEP_N   FIXED BIN(31) INIT(0);
+  DCL I         FIXED BIN(31);
+
+  EXEC SQL INCLUDE SQLCA;
+
+  ON ENDFILE(TRXIN) EOF_FLAG = '1'B;
+  ON ERROR BEGIN;
+     PUT SKIP LIST('FIDMAIN: unhandled error, abend.');
+     CALL FIDAUDIT('FIDMAIN         ', 'ABEND   ',
+                   'unhandled ON ERROR -- transaction stream halted');
+     RC = RC_FATAL;
+     GO TO DRAIN;
+  END;
+
+  OPEN FILE(TRXIN);
+
+  READ_LOOP:
+  DO WHILE (^EOF_FLAG);
+     READ FILE(TRXIN) INTO(TRXBUF);
+     IF EOF_FLAG THEN LEAVE READ_LOOP;
+     N_READ = N_READ + 1;
+     TRX_PTR = ADDR(TRXBUF);
+
+     /* run input validation; bypass the record on any non-zero RC  */
+     CALL FIDVAL(TRX_PTR, SUBRC);
+     IF SUBRC ^= RC_OK THEN DO;
+        N_BYPASS = N_BYPASS + 1;
+        CALL FIDAUDIT(TRX_REC.TRX_ID, 'VALIDATE',
+                      'record failed input validation, skipped');
+        ITERATE READ_LOOP;
+     END;
+
+     /* track accts touched today so end-of-day cash sweep can scan
+        only the working set rather than the full master file       */
+     IF SWEEP_N < HBOUND(SWEEP_LIST,1) THEN DO;
+        SWEEP_N = SWEEP_N + 1;
+        SWEEP_LIST(SWEEP_N) = TRX_REC.TRX_ACCT_NUM;
+     END;
+
+     CUR_BATCH = TRX_REC.TRX_BATCH_NO;
+
+     SELECT (TRX_REC.TRX_TYPE);
+        WHEN (TRX_BUY, TRX_SELL)            CALL FIDTAXLT(TRX_PTR, SUBRC);
+        WHEN (TRX_DIV_CASH, TRX_INTEREST,
+              TRX_DEPOSIT, TRX_DISTRIB,
+              TRX_TRANSFER_IN,
+              TRX_TRANSFER_OUT)             CALL FIDPOST (TRX_PTR, SUBRC);
+        WHEN (TRX_FEE_BILL)                 CALL FIDFEES (TRX_PTR, SUBRC);
+        WHEN (TRX_FX_TRADE)                 CALL FIDFX   (TRX_PTR, SUBRC);
+        WHEN (TRX_DIV_STOCK, TRX_SPLIT,
+              TRX_SPINOFF)                  CALL FIDCORP (TRX_PTR, SUBRC);
+        WHEN (TRX_REVERSAL) DO;
+           /* a reversal carries the same TRX_TYPE in TRX_FILLER(1:4) -
+              dispatch on that so the offset/sign work is symmetric.  */
+           SUBSTR(TRX_REC.TRX_TYPE,1,4) = SUBSTR(TRX_REC.TRX_FILLER,1,4);
+           TRX_REC.TRX_QTY = -TRX_REC.TRX_QTY;
+           TRX_REC.TRX_GROSS_AMT = -TRX_REC.TRX_GROSS_AMT;
+           CALL FIDPOST(TRX_PTR, SUBRC);
+        END;
+        OTHERWISE DO;
+           CALL FIDAUDIT(TRX_REC.TRX_ID, 'DISPATCH',
+                         'unknown TRX_TYPE -- record bypassed');
+           SUBRC = RC_WARN;
+        END;
+     END;
+
+     IF SUBRC = RC_OK THEN
+        N_POSTED = N_POSTED + 1;
+     ELSE IF SUBRC = RC_WARN THEN DO;
+        N_BYPASS = N_BYPASS + 1;
+        IF RC < RC_WARN THEN RC = RC_WARN;
+     END;
+     ELSE DO;
+        RC = RC_ERR;
+        EXEC SQL ROLLBACK;
+        LEAVE READ_LOOP;
+     END;
+
+     /* periodic commit to bound the lock footprint                  */
+     IF MOD(N_READ, COMMIT_AT) = 0 THEN
+        EXEC SQL COMMIT;
+  END READ_LOOP;
+
+  /* end-of-day cash sweep across all accounts touched today         */
+  DO I = 1 TO SWEEP_N;
+     CALL FIDCASH(SWEEP_LIST(I), SUBRC);
+     IF SUBRC ^= RC_OK & RC < RC_WARN THEN RC = RC_WARN;
+  END;
+
+DRAIN:
+  CLOSE FILE(TRXIN);
+  EXEC SQL COMMIT;
+
+  PUT SKIP LIST('FIDMAIN run summary');
+  PUT SKIP LIST('  records read     :', N_READ);
+  PUT SKIP LIST('  records posted   :', N_POSTED);
+  PUT SKIP LIST('  records bypassed :', N_BYPASS);
+  PUT SKIP LIST('  exit code        :', RC);
+
+  CALL PLIRETC(RC);
+
+ END FIDMAIN;

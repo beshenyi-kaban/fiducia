@@ -1,0 +1,166 @@
+ *PROCESS MARGINS(2,72) OPTIONS(STMT);
+/******************************************************************/
+/*  FIDPOST  --  post a cash-side transaction to an account ledger */
+/*                                                                 */
+/*  Updates the principal-or-income balance, writes a row to       */
+/*  FID.LEDGER, and emits a GL hand-off journal pair.  Income      */
+/*  receipts (dividends, coupons, interest) move the income side;  */
+/*  contributions and distributions move principal.                */
+/******************************************************************/
+ FIDPOST: PROC(P_TRX, P_RC) REORDER;
+
+  %INCLUDE ACCOUNTS;
+  %INCLUDE TRANSACTIONS;
+  %INCLUDE LEDGER;
+  %INCLUDE CODES;
+
+  DCL P_TRX     POINTER;
+  DCL P_RC      FIXED BIN(15);
+
+  DCL FIDAUDIT  ENTRY(CHAR(16), CHAR(8), CHAR(60));
+
+  DCL ACCT_BUF  CHAR(256) BASED(ACCT_PTR);
+  DCL LDG_BUF   CHAR(120) BASED(LDG_PTR);
+  DCL GL_BUF    CHAR(150) BASED(GL_PTR);
+  DCL ALLOC_LDG CHAR(120);
+  DCL ALLOC_GL  CHAR(150);
+  DCL AMT       FIXED DEC(15,2);
+  DCL DESC      CHAR(40);
+  DCL SQLSTMT   CHAR(512) VAR;
+
+  EXEC SQL INCLUDE SQLCA;
+  EXEC SQL DECLARE :HV_ACCT_NUM CHAR(12);
+
+  TRX_PTR = P_TRX;
+  P_RC    = RC_OK;
+  LDG_PTR = ADDR(ALLOC_LDG);
+  GL_PTR  = ADDR(ALLOC_GL);
+
+  /* fetch the account master record into the based ACCT_REC -- the
+     row is FOR UPDATE, lock is released by the caller's COMMIT.    */
+  EXEC SQL
+     SELECT ACCT_NUM, ACCT_TYPE, ACCT_STATUS, ACCT_BASE_CCY,
+            ACCT_PRIN_BAL, ACCT_INC_BAL
+       INTO :ACCT_REC.ACCT_NUM, :ACCT_REC.ACCT_TYPE,
+            :ACCT_REC.ACCT_STATUS, :ACCT_REC.ACCT_BASE_CCY,
+            :ACCT_REC.ACCT_PRIN_BAL, :ACCT_REC.ACCT_INC_BAL
+       FROM FID.ACCT_MASTER
+      WHERE ACCT_NUM = :TRX_REC.TRX_ACCT_NUM
+        FOR UPDATE OF ACCT_PRIN_BAL, ACCT_INC_BAL;
+
+  IF SQLCODE = 100 THEN DO;
+     P_RC = RC_ERR;
+     CALL FIDAUDIT(TRX_REC.TRX_ID, 'POST    ',
+                   'account master not found');
+     RETURN;
+  END;
+
+  /* business-rule guard: closed accounts may still receive a final
+     income payment but never any other activity.                    */
+  IF ACCT_REC.ACCT_STATUS = 'C' &
+     TRX_REC.TRX_TYPE     ^= TRX_INTEREST THEN DO;
+     P_RC = RC_ERR;
+     CALL FIDAUDIT(TRX_REC.TRX_ID, 'POST    ',
+                   'activity on closed account rejected');
+     RETURN;
+  END;
+
+  /* sign convention: deposit / income receipt / transfer-in increase
+     the balance; distribution / transfer-out decrease.               */
+  AMT = TRX_REC.TRX_NET_AMT;
+  SELECT (TRX_REC.TRX_TYPE);
+     WHEN (TRX_DISTRIB, TRX_TRANSFER_OUT) AMT = -AMT;
+     OTHERWISE;
+  END;
+
+  /* pick the side: dividends / interest / coupons go to INCOME, all
+     other cash motions are PRINCIPAL.  Caller may override via
+     TRX_PI_FLAG; if set we trust it.                                 */
+  IF TRX_REC.TRX_PI_FLAG = PI_INCOME |
+     TRX_REC.TRX_TYPE    = TRX_DIV_CASH  |
+     TRX_REC.TRX_TYPE    = TRX_INTEREST  THEN DO;
+     ACCT_REC.ACCT_INC_BAL = ACCT_REC.ACCT_INC_BAL + AMT;
+     LDG_REC_PI: ;
+     LDG_PI_VAL = PI_INCOME;
+  END;
+  ELSE DO;
+     ACCT_REC.ACCT_PRIN_BAL = ACCT_REC.ACCT_PRIN_BAL + AMT;
+     LDG_PI_VAL = PI_PRINCIPAL;
+  END;
+
+  EXEC SQL
+     UPDATE FID.ACCT_MASTER
+        SET ACCT_PRIN_BAL = :ACCT_REC.ACCT_PRIN_BAL,
+            ACCT_INC_BAL  = :ACCT_REC.ACCT_INC_BAL
+      WHERE ACCT_NUM      = :TRX_REC.TRX_ACCT_NUM;
+
+  /* ledger row -- LDG.LEDGER table.  Sequence numbers are produced
+     by the DB2 IDENTITY column on insert.                            */
+  LDG_REC.LDG_ACCT_NUM  = TRX_REC.TRX_ACCT_NUM;
+  LDG_REC.LDG_POST_DT   = TRX_REC.TRX_SETTLE_DT;
+  LDG_REC.LDG_TRX_ID    = TRX_REC.TRX_ID;
+  LDG_REC.LDG_PI        = LDG_PI_VAL;
+  LDG_REC.LDG_DR_CR     = ' ';
+  IF AMT >= 0 THEN LDG_REC.LDG_DR_CR = 'C';
+              ELSE LDG_REC.LDG_DR_CR = 'D';
+  LDG_REC.LDG_AMT       = AMT;
+  LDG_REC.LDG_CCY       = TRX_REC.TRX_CCY;
+  IF LDG_PI_VAL = PI_INCOME THEN
+     LDG_REC.LDG_BAL_AFTER = ACCT_REC.ACCT_INC_BAL;
+  ELSE
+     LDG_REC.LDG_BAL_AFTER = ACCT_REC.ACCT_PRIN_BAL;
+  LDG_REC.LDG_DESC = SUBSTR(TRX_REC.TRX_TYPE, 1, 4) || ' POSTED';
+
+  EXEC SQL
+     INSERT INTO FID.LEDGER
+            (ACCT_NUM, POST_DT, TRX_ID, PI, DR_CR, AMT, CCY,
+             BAL_AFTER, DESCR)
+     VALUES (:LDG_REC.LDG_ACCT_NUM, :LDG_REC.LDG_POST_DT,
+             :LDG_REC.LDG_TRX_ID,   :LDG_REC.LDG_PI,
+             :LDG_REC.LDG_DR_CR,    :LDG_REC.LDG_AMT,
+             :LDG_REC.LDG_CCY,      :LDG_REC.LDG_BAL_AFTER,
+             :LDG_REC.LDG_DESC);
+
+  /* GL hand-off pair.  Cash omnibus on one side, principal- or
+     income-payable on the other.                                    */
+  GL_REC.GL_BATCH = 'FIDPOST ';
+  GL_REC.GL_DT    = TRX_REC.TRX_SETTLE_DT;
+  GL_REC.GL_AMT   = ABS(AMT);
+  GL_REC.GL_CCY   = TRX_REC.TRX_CCY;
+  GL_REC.GL_REF   = TRX_REC.TRX_ID;
+  GL_REC.GL_DESC  = TRX_REC.TRX_TYPE || ' ' || TRX_REC.TRX_ACCT_NUM;
+  IF AMT >= 0 THEN DO;
+     GL_REC.GL_DR_ACCT = GL_CASH_OMNIBUS;
+     IF LDG_PI_VAL = PI_INCOME THEN
+        GL_REC.GL_CR_ACCT = GL_INCOME_PAYABLE;
+     ELSE
+        GL_REC.GL_CR_ACCT = GL_PRIN_PAYABLE;
+  END;
+  ELSE DO;
+     IF LDG_PI_VAL = PI_INCOME THEN
+        GL_REC.GL_DR_ACCT = GL_INCOME_PAYABLE;
+     ELSE
+        GL_REC.GL_DR_ACCT = GL_PRIN_PAYABLE;
+        GL_REC.GL_CR_ACCT = GL_CASH_OMNIBUS;
+  END;
+
+  /* dynamic SQL because the GL journal table is partitioned by year
+     and the table name varies (GL_JRNL_<yyyy>).                      */
+  SQLSTMT = 'INSERT INTO FID.GL_JRNL_'
+         || SUBSTR(CHAR(GL_REC.GL_DT),1,4)
+         || ' (BATCH,DT,DR_ACCT,CR_ACCT,AMT,CCY,REF,DESCR) '
+         || 'VALUES (''' || GL_REC.GL_BATCH || ''','
+         || CHAR(GL_REC.GL_DT) || ','''
+         || GL_REC.GL_DR_ACCT || ''','''
+         || GL_REC.GL_CR_ACCT || ''','
+         || CHAR(GL_REC.GL_AMT) || ','''
+         || GL_REC.GL_CCY || ''','''
+         || GL_REC.GL_REF || ''','''
+         || GL_REC.GL_DESC || ''')';
+  EXEC SQL EXECUTE IMMEDIATE :SQLSTMT;
+
+  CALL FIDAUDIT(TRX_REC.TRX_ID, 'POST    ', 'posted');
+  RETURN;
+
+  DCL LDG_PI_VAL CHAR(1);
+ END FIDPOST;
